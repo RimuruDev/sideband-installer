@@ -11,6 +11,10 @@
 #
 # Safe to re-run: re-running this script updates Sideband to the latest
 # version on PyPI and rebuilds the app bundle.
+#
+# Everything is also written to a log file (path printed below and on any
+# error), so if something goes wrong on an unfamiliar Mac, that file can be
+# sent along when asking for help.
 
 set -u
 
@@ -18,11 +22,18 @@ APP_SUPPORT_DIR="$HOME/Library/Application Support/Sideband"
 VENV_DIR="$APP_SUPPORT_DIR/venv"
 STAGING_APP="$APP_SUPPORT_DIR/Sideband.app"
 
+LOG_DIR="$HOME/Library/Logs/Sideband Installer"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/install-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
 pause_on_exit() {
     status=$?
     echo
     if [ "$status" -ne 0 ]; then
         echo "Установка прервана (код ошибки $status). Смотрите сообщение об ошибке выше."
+        echo "Полный лог установки сохранён в:"
+        echo "  $LOG_FILE"
     fi
     read -n 1 -s -r -p "Нажмите любую клавишу, чтобы закрыть это окно..."
     echo
@@ -33,12 +44,52 @@ echo "================================================"
 echo "  Установка Sideband для macOS"
 echo "================================================"
 echo
+echo "Лог этой установки сохраняется в:"
+echo "  $LOG_FILE"
+echo "macOS: $(sw_vers -productVersion 2>/dev/null || echo unknown) ($(uname -m))"
+echo
+
+# ---------------------------------------------------------------------------
+# Homebrew is only needed as a fallback, to install Python itself if no
+# suitable version is already on the system. It's fetched lazily (see
+# ensure_homebrew below), not up front, so machines that already have a
+# working Python are left alone.
+# ---------------------------------------------------------------------------
+ensure_homebrew() {
+    if command -v brew >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ -x /opt/homebrew/bin/brew ]; then
+        eval "$(/opt/homebrew/bin/brew shellenv)"
+        return 0
+    fi
+    if [ -x /usr/local/bin/brew ]; then
+        eval "$(/usr/local/bin/brew shellenv)"
+        return 0
+    fi
+
+    echo
+    echo "Homebrew не найден на этом компьютере - устанавливаю его."
+    echo "(macOS может попросить пароль администратора - это нормально,"
+    echo "так Homebrew ставится на любой Mac)."
+    NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+
+    if [ -x /opt/homebrew/bin/brew ]; then
+        eval "$(/opt/homebrew/bin/brew shellenv)"
+    elif [ -x /usr/local/bin/brew ]; then
+        eval "$(/usr/local/bin/brew shellenv)"
+    fi
+
+    command -v brew >/dev/null 2>&1
+}
 
 # ---------------------------------------------------------------------------
 # 1. Find a Python interpreter compatible with Kivy (Sideband's GUI toolkit).
 #    As of mid-2026, Kivy has no published wheels for Python 3.13/3.14, so we
 #    specifically look for 3.9-3.12 rather than trusting whatever "python3"
-#    happens to resolve to.
+#    happens to resolve to. This also has to work on Macs several macOS
+#    versions behind the one this script was written on, so we don't assume
+#    Homebrew, Xcode tools, or any particular Python is already installed.
 # ---------------------------------------------------------------------------
 PYTHON_BIN=""
 
@@ -64,17 +115,46 @@ if [ -z "$PYTHON_BIN" ] && command -v python3 >/dev/null 2>&1; then
     fi
 fi
 
+# No suitable Python anywhere on the system - install one via Homebrew,
+# installing Homebrew itself first if needed.
 if [ -z "$PYTHON_BIN" ]; then
-    echo "Не найден подходящий Python (нужна версия 3.9-3.12)."
+    echo "Подходящий Python (3.9-3.12) на компьютере не найден, пробую поставить через Homebrew..."
+    if ensure_homebrew; then
+        echo "Обновляю Homebrew (brew update)..."
+        brew update || true
+        for formula in python@3.12 python@3.11 python@3.10 python@3.9; do
+            echo
+            echo "Пробую поставить $formula..."
+            if brew install "$formula"; then
+                bin_name="${formula#python@}"
+                brew_prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+                candidate="$brew_prefix/bin/python$bin_name"
+                if [ -x "$candidate" ]; then
+                    PYTHON_BIN="$candidate"
+                    break
+                fi
+            else
+                echo "Не получилось поставить $formula (возможно, для этой версии macOS нет готовой сборки), пробую другую версию..."
+            fi
+        done
+    else
+        echo "Не удалось автоматически установить Homebrew."
+    fi
+fi
+
+if [ -z "$PYTHON_BIN" ]; then
+    echo
+    echo "Не удалось найти или установить подходящий Python (нужна версия 3.9-3.12)."
     echo "Kivy - библиотека, которую использует Sideband для интерфейса, - пока"
     echo "не имеет готовых сборок для Python 3.13/3.14."
     echo
-    echo "Установите Python 3.12 одним из способов:"
+    echo "Установите Python 3.12 вручную одним из способов и запустите этот файл ещё раз:"
     echo "  - через Homebrew:  brew install python@3.12"
     echo "  - или скачайте установщик:"
     echo "    https://www.python.org/downloads/release/python-3127/"
     echo
-    echo "После установки запустите этот файл ещё раз."
+    echo "Лог этой попытки сохранён в:"
+    echo "  $LOG_FILE"
     exit 1
 fi
 
@@ -93,7 +173,12 @@ if [ ! -x "$VENV_DIR/bin/python3" ]; then
     echo
     echo "Создаю изолированное окружение Python в:"
     echo "  $VENV_DIR"
-    "$PYTHON_BIN" -m venv "$VENV_DIR"
+    if ! "$PYTHON_BIN" -m venv "$VENV_DIR"; then
+        echo
+        echo "Не удалось создать виртуальное окружение Python. Подробности - в логе:"
+        echo "  $LOG_FILE"
+        exit 1
+    fi
 fi
 
 VENV_PY="$VENV_DIR/bin/python3"
@@ -103,8 +188,20 @@ VENV_PY="$VENV_DIR/bin/python3"
 # ---------------------------------------------------------------------------
 echo
 echo "Устанавливаю/обновляю Sideband из PyPI (пакет sbapp)..."
-"$VENV_PY" -m pip install --upgrade pip
-"$VENV_PY" -m pip install --upgrade sbapp
+"$VENV_PY" -m pip install --upgrade pip || true
+
+if ! "$VENV_PY" -m pip install --upgrade sbapp; then
+    echo
+    echo "Не удалось установить Sideband (пакет sbapp) через pip."
+    echo "Проверьте подключение к интернету. Если в сообщениях об ошибке выше"
+    echo "упоминается сборка из исходников (что-то вроде 'error: command ... failed'),"
+    echo "попробуйте установить инструменты разработчика и запустить файл ещё раз:"
+    echo "  xcode-select --install"
+    echo
+    echo "Полный лог установки:"
+    echo "  $LOG_FILE"
+    exit 1
+fi
 
 SITE_PACKAGES="$("$VENV_PY" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 VERSION="$("$VENV_PY" -m pip show sbapp 2>/dev/null | awk -F': ' '/^Version:/{print $2}')"
@@ -197,6 +294,7 @@ echo "  $TARGET_DIR/Sideband.app"
 echo "================================================"
 echo
 echo "Чтобы обновить Sideband в будущем - запустите этот файл ещё раз."
+echo "Лог этой установки: $LOG_FILE"
 echo
 echo "Запускаю Sideband..."
 open "$TARGET_DIR/Sideband.app"
